@@ -18,6 +18,16 @@ import functools
 import io
 import pstats
 
+from fastapi import FastAPI, Request
+from prometheus_client import Counter, Histogram, make_asgi_app
+
+import logging
+
+from opentelemetry._logs import set_logger_provider
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
 PROFILING = {"enabled": False}          # off by default, so normal requests pay nothing
 
 
@@ -51,29 +61,97 @@ trace.set_tracer_provider(provider)
 tracer = trace.get_tracer("orders-api")
 # -----------------------------------------
 
+# ---------- Prometheus setup ----------
+
+REQUESTS = Counter(
+    "http_requests_total",                       # metric name
+    "Total HTTP requests",                       # description
+    ["method", "route", "status"],               # labels
+)
+LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request latency",
+    ["method", "route"],
+    buckets=[0.05, 0.1, 0.25, 0.5, 1, 2, 5],     # time buckets, in seconds
+)
+
+# -----------------------------------------
+
+# ---------------- Loki Setup -----------------------
+
+resource = Resource.create({"service.name": "orders-api"})        # NEW: defined once
+provider = TracerProvider(resource=resource)                       # was: Resource.create(...) inline
+
+# ---------- Logging: terminal + Loki ----------
+class TraceIdFilter(logging.Filter):
+    """Adds the current trace_id to every log record (for the terminal format)."""
+    def filter(self, record):
+        ctx = trace.get_current_span().get_span_context()
+        record.trace_id = format(ctx.trace_id, "032x") if ctx.is_valid else "-"
+        return True
+
+
+# 1) Terminal handler: so you still see logs while developing
+console = logging.StreamHandler()
+console.addFilter(TraceIdFilter())
+console.setFormatter(logging.Formatter("%(asctime)s %(levelname)s trace_id=%(trace_id)s %(message)s"))
+
+# 2) Loki handler: OpenTelemetry sends log records to Loki over OTLP
+logger_provider = LoggerProvider(resource=resource)
+logger_provider.add_log_record_processor(
+    BatchLogRecordProcessor(OTLPLogExporter(endpoint="http://localhost:3100/otlp/v1/logs"))
+)
+set_logger_provider(logger_provider)
+loki = LoggingHandler(level=logging.INFO, logger_provider=logger_provider)
+
+log = logging.getLogger("orders-api")
+log.setLevel(logging.INFO)
+log.addHandler(console)
+log.addHandler(loki)
+
+# -----------------------------------------
+
+
 app = FastAPI()
 
+app.mount("/metrics", make_asgi_app())           # Prometheus will read this page
+
+@app.middleware("http")
+async def prometheus_middleware(request: Request, call_next):
+    if request.url.path.startswith("/metrics"):     # skip Prometheus reading the metrics page
+        return await call_next(request)
+    start = time.perf_counter()
+    response = await call_next(request)
+    route = request.scope.get("route")
+    path = route.path if route else "unmatched"     # 404s like /favicon.ico stay "unmatched"
+    REQUESTS.labels(request.method, path, response.status_code).inc()
+    LATENCY.labels(request.method, path).observe(time.perf_counter() - start)
+    return response
 
 async def fetch_orders_from_db(location_id: int):
     with tracer.start_as_current_span("db.fetch_orders") as span:
         span.set_attribute("location_id", location_id)
+        log.info("fetching orders for location_id=%s", location_id)        # NEW
         await asyncio.sleep(0.1)
-        return [{"id": i, "item": f"item-{i % 50}", "customer": f"cust-{i % 24000}"}
-                for i in range(30_000)]
+        orders = [{"id": i, "item": f"item-{i % 50}", "customer": f"cust-{i % 24000}"}
+                  for i in range(30_000)]
+        log.info("fetched %d orders", len(orders))                         # NEW
+        return orders
 
 
 async def call_llm_for_summary(orders):
     with tracer.start_as_current_span("llm.summary") as span:
         span.set_attribute("order_count", len(orders))
+        log.info("calling LLM with %d orders", len(orders))                # NEW
         await asyncio.sleep(0.8)
         return f"{len(orders)} orders today, mostly bread and aloo tikki"
 
 def find_repeat_customers(orders):
-    seen, repeats = set(), []          # list → set
+    seen, repeats = [], []             # list again (slow on purpose)
     for o in orders:
-        if o["customer"] in seen:      # set lookup: O(1), uses a hash
+        if o["customer"] in seen:
             repeats.append(o["customer"])
-        seen.add(o["customer"])        # append → add
+        seen.append(o["customer"])
     return repeats
 
 @profile_if_enabled
